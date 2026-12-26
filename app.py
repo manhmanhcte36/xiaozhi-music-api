@@ -1,547 +1,435 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Xiaozhi Music API Cloud v1.5 (cho ESP32-S3 ES3C35P)
-- Chay 24/7 mien phi tren Render ($PORT) hoac Hugging Face Spaces (Docker, port 7860).
-- Tinh nang chon ban goc thong minh (v1.5):
-  + Quet nhanh metadata top 6 ket qua (khong tai file), tu dong loai/ha diem cac ban
-    remix, vinahouse, tiktok, speed up, nightcore, karaoke, beat, slowed, cover, mashup
-    (tru khi nguoi dung chu dong go tu khoa do trong ten bai).
-  + Uu tien ban goc / Official / MV / Audio / Lyric / Vietsub va bo qua video Shorts (<30s).
-- Giai ma JS challenge YouTube bang Deno 2.x (--js-runtimes deno) + YT_COOKIES.
-- Ho tro dan link truc tiep (https://...) va giu nguyen tieng Viet co dau (X-Track-Title-UTF8).
-"""
-
-import hashlib
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
-import threading
-import time
-import unicodedata
+import tempfile
 import urllib.parse
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+import urllib.request
+from urllib.parse import quote
 
-CACHE_DIR = Path(os.environ.get("MUSIC_CACHE_DIR", "/tmp/xiaozhi_music_cache"))
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-MAX_CACHE_FILES = 20
-MP3_BITRATE = os.environ.get("MP3_BITRATE", "128k")
-MAX_DURATION_SEC = int(os.environ.get("MAX_DURATION_SEC", "600"))  # Toi da 10 phut/bai
-MIN_DURATION_SEC = int(os.environ.get("MIN_DURATION_SEC", "35"))   # Bo qua video Shorts < 35s
-INSECURE_SSL = os.environ.get("YTDLP_NO_CHECK_CERT", "").strip() == "1"
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
-COOKIES_PATH = Path("/tmp/yt_cookies.txt")
-HAS_YT_COOKIES = bool(os.environ.get("YT_COOKIES", "").strip())
-if HAS_YT_COOKIES:
-    COOKIES_PATH.write_text(os.environ["YT_COOKIES"], encoding="utf-8")
+app = FastAPI(title="ESP32-S3 YouTube to AVI API", version="1.1.0")
 
-HAS_DENO = shutil.which("deno") is not None
-HAS_NODE = shutil.which("node") is not None
+PRESETS = {
+    "hd": {"w": 480, "h": 320, "fps": 30, "q": "10"},
+    "smooth": {"w": 320, "h": 214, "fps": 30, "q": "10"},
+}
 
-CACHE_LOCK = threading.Lock()
-TRACK_META: dict[str, dict] = {}
-
-# Cac tu khoa thuong la ban che/remix — se bi ha diem neu nguoi dung KHONG go trong query
-AVOID_KEYWORDS = [
-    "remix", "vinahouse", "tiktok", "tik tok", "hot trend",
-    "speed up", "sped up", "nightcore", "slowed", "reverb",
-    "karaoke", "beat", "instrumental", "mashup", "nonstop",
-    "dj ", " 8d", "8d ", "cover", "live", "lofi", "piano version",
-    "guitar version", "nhac che", "nhạc chế", "parody",
-]
-
-# Cac tu khoa uu tien ban goc / audio chinh thuc
-PREFER_KEYWORDS = [
-    "official music video", "official mv", "official audio", "official video",
-    "official", "mv", "lyric", "lyrics", "vietsub", "audio",
-]
+COOKIES_PATH = "/tmp/yt_cookies.txt"
+UA_BROWSER = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
-def cleanup_cache_locked():
-    mp3s = sorted(CACHE_DIR.glob("*.mp3"), key=lambda p: p.stat().st_mtime)
-    while len(mp3s) > MAX_CACHE_FILES:
-        old = mp3s.pop(0)
+def ensure_cookies_file() -> str | None:
+    b64 = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if not b64:
+        return None
+    if not os.path.exists(COOKIES_PATH):
         try:
-            old.unlink()
-        except OSError:
-            pass
+            with open(COOKIES_PATH, "wb") as f:
+                f.write(base64.b64decode(b64))
+        except Exception:
+            return None
+    return COOKIES_PATH
 
 
-def make_track_id(query: str) -> str:
-    norm = re.sub(r"\s+", " ", query.strip().lower())
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+def ytdlp_base_args(player_clients: str | None = None) -> list[str]:
+    args = ["yt-dlp", "--no-warnings", "--no-playlist"]
+    if player_clients:
+        args.extend(["--extractor-args", f"youtube:player_client={player_clients}"])
+    ck = ensure_cookies_file()
+    if ck:
+        args.extend(["--cookies", ck])
+    return args
 
 
-def strip_vi_accents(text: str) -> str:
-    s = text.replace("đ", "d").replace("Đ", "D")
-    s = unicodedata.normalize("NFKD", s)
-    return "".join(ch for ch in s if not unicodedata.combining(ch)).strip()
+def sanitize_filename(name: str) -> str:
+    clean = re.sub(r'[\\/:*?"<>|]+', " ", name or "video").strip()
+    clean = re.sub(r"\s+", " ", clean)
+    return (clean[:80] or "video") + ".avi"
 
 
-def _parse_ytdlp_json(stdout: str, fallback_title: str) -> tuple[str, str, int]:
-    title = fallback_title
-    artist = ""
-    duration = 0
-    for line in (stdout or "").splitlines():
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                info = json.loads(line)
-                title = info.get("title") or fallback_title
-                artist = info.get("uploader") or info.get("artist") or ""
-                duration = int(info.get("duration") or 0)
-                break
-            except Exception:
-                pass
-    return title, artist, duration
+def validate_vid(v: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", v):
+        raise HTTPException(status_code=400, detail="Video ID không hợp lệ")
+    return v
 
 
-def _convert_to_mp3(src_file: Path, dst_mp3: Path, timeout_sec: int = 55) -> bool:
-    """Chuyen file am thanh bat ky sang MP3 128kbps 44.1kHz bang ffmpeg."""
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-threads", "2",
-        "-i", str(src_file),
-        "-vn", "-ar", "44100", "-ac", "2", "-b:a", MP3_BITRATE,
-        str(dst_mp3),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-    return proc.returncode == 0 and dst_mp3.exists() and dst_mp3.stat().st_size > 4096
+def parse_duration_text(text: str) -> int:
+    if not text:
+        return 0
+    parts = [p for p in text.strip().split(":") if p.isdigit()]
+    if not parts:
+        return 0
+    total = 0
+    for p in parts:
+        total = total * 60 + int(p)
+    return total
 
 
-def _js_runtime_args() -> list[str]:
-    if HAS_DENO:
-        return ["--js-runtimes", "deno"]
-    if HAS_NODE:
-        return ["--js-runtimes", "node"]
-    return []
+def extract_video_renderers(obj, out: list[dict], limit: int) -> None:
+    if len(out) >= limit:
+        return
+    if isinstance(obj, dict):
+        vr = obj.get("videoRenderer")
+        if isinstance(vr, dict) and vr.get("videoId"):
+            vid = vr["videoId"]
+            title_obj = vr.get("title") or {}
+            title = title_obj.get("simpleText") or "".join(
+                r.get("text", "") for r in (title_obj.get("runs") or [])
+            )
+            owner_obj = vr.get("ownerText") or vr.get("longBylineText") or {}
+            channel = owner_obj.get("simpleText") or "".join(
+                r.get("text", "") for r in (owner_obj.get("runs") or [])
+            )
+            dur_obj = vr.get("lengthText") or {}
+            dur_text = dur_obj.get("simpleText") or "".join(
+                r.get("text", "") for r in (dur_obj.get("runs") or [])
+            )
+            if title:
+                out.append({
+                    "id": vid,
+                    "title": title.strip(),
+                    "channel": channel.strip(),
+                    "duration_sec": parse_duration_text(dur_text),
+                    "duration_text": dur_text.strip() or "--:--",
+                    "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+                })
+                return
+        for v in obj.values():
+            extract_video_renderers(v, out, limit)
+            if len(out) >= limit:
+                return
+    elif isinstance(obj, list):
+        for item in obj:
+            extract_video_renderers(item, out, limit)
+            if len(out) >= limit:
+                return
 
 
-def _score_candidate(entry: dict, query: str, idx: int) -> float:
-    """Cham diem ung vien tim kiem: uu tien ban goc, tranh remix/tiktok/shorts neu khong yeu cau."""
-    title_raw = (entry.get("title") or "").lower()
-    title_ascii = strip_vi_accents(title_raw)
-    uploader = (entry.get("uploader") or entry.get("channel") or "").lower()
-    q_raw = query.lower()
-    q_ascii = strip_vi_accents(q_raw)
-    dur = entry.get("duration")
-
-    # Loai ngay neu thoi luong ngoai pham vi (qua dai hoac qua ngan kieu Shorts)
-    if isinstance(dur, (int, float)) and dur > 0:
-        if dur > MAX_DURATION_SEC:
-            return -10000.0
-        if dur < MIN_DURATION_SEC:
-            return -5000.0
-
-    # Diem nen theo thu tu ket qua (ket qua dau cao hon chut)
-    score = 100.0 - idx * 4.0
-
-    # Phat nang cac tu khoa remix/tiktok/karaoke... neu nguoi dung KHONG go chung
-    for kw in AVOID_KEYWORDS:
-        kw_clean = kw.strip()
-        user_asked = (kw_clean in q_raw) or (kw_clean in q_ascii)
-        in_title = (kw in title_raw) or (kw in title_ascii)
-        if in_title and not user_asked:
-            score -= 65.0
-        elif in_title and user_asked:
-            score += 35.0
-
-    # Cong diem cho ban goc / Official / MV / Audio / kenh Topic-VEVO
-    for kw in PREFER_KEYWORDS:
-        if kw in title_raw or kw in title_ascii:
-            score += 18.0
-            break
-
-    if uploader.endswith("- topic") or "official" in uploader or "vevo" in uploader:
-        score += 22.0
-
-    # Uu tien do dai pho bien cua 1 bai hat (2 - 6 phut)
-    if isinstance(dur, (int, float)) and 120 <= dur <= 390:
-        score += 10.0
-
-    return score
+def search_via_innertube(q: str, limit: int) -> list[dict]:
+    payload = json.dumps({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "vi",
+                "gl": "VN",
+            }
+        },
+        "query": q,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": UA_BROWSER,
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    items: list[dict] = []
+    extract_video_renderers(data, items, limit)
+    return items
 
 
-def _pick_best_url(search_prefix: str, query: str, use_cookies: bool, timeout_sec: int = 18) -> str | None:
-    """
-    Quet nhanh metadata top 6 ket qua (--flat-playlist --dump-single-json, khong tai file)
-    de chon dung URL ban goc thay vi ban remix.
-    """
-    cmd = [
-        "yt-dlp",
-        "--flat-playlist",
-        "--dump-single-json",
-        "--no-warnings",
-        "--force-ipv4",
-        "--socket-timeout", "10",
-    ]
-    if INSECURE_SSL:
-        cmd.append("--no-check-certificates")
-    if use_cookies and COOKIES_PATH.exists():
-        cmd.extend(["--cookies", str(COOKIES_PATH)])
-    cmd.append(f"{search_prefix}6:{query}")
+def search_via_yt_html(q: str, limit: int) -> list[dict]:
+    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(q)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA_BROWSER,
+            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+    m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", html, re.S)
+    if not m:
+        return []
+    data = json.loads(m.group(1))
+    items: list[dict] = []
+    extract_video_renderers(data, items, limit)
+    return items
+
+
+def search_via_ytdlp(q: str, limit: int) -> list[dict]:
+    cmd = ytdlp_base_args(None) + ["--flat-playlist", "--dump-single-json", f"ytsearch{limit}:{q}"]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if not res.stdout.strip():
+        raise RuntimeError((res.stderr or "yt-dlp search failed").strip().splitlines()[-1])
+    data = json.loads(res.stdout)
+    items: list[dict] = []
+    for e in data.get("entries") or []:
+        vid = e.get("id")
+        if not vid:
+            continue
+        dur = e.get("duration") or 0
+        mins, secs = divmod(int(dur), 60)
+        items.append({
+            "id": vid,
+            "title": e.get("title") or vid,
+            "channel": e.get("channel") or e.get("uploader") or "",
+            "duration_sec": int(dur),
+            "duration_text": f"{mins:02d}:{secs:02d}" if dur else "--:--",
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        })
+    return items[:limit]
+
+
+def build_ffmpeg_avi_cmd(
+    input_src: str,
+    output_dst: str,
+    preset: str,
+    pipe_out: bool = False,
+    start_sec: int = 0,
+) -> list[str]:
+    p = PRESETS[preset]
+    vf = (
+        f"scale={p['w']}:{p['h']}:force_original_aspect_ratio=decrease,"
+        f"pad={p['w']}:{p['h']}:(ow-iw)/2:(oh-ih)/2,fps={p['fps']}"
+    )
+    cmd = ["ffmpeg", "-loglevel", "error", "-y"]
+    if start_sec > 0:
+        cmd.extend(["-ss", str(start_sec)])
+    cmd.extend([
+        "-i", input_src,
+        "-vf", vf,
+        "-c:v", "mjpeg",
+        "-q:v", p["q"],
+        "-c:a", "pcm_s16le",
+        "-ar", "16000",
+        "-ac", "1",
+    ])
+    if pipe_out:
+        cmd.extend(["-f", "avi", "pipe:1"])
+    else:
+        cmd.append(output_dst)
+    return cmd
+
+
+def short_err(stderr: str, fallback: str) -> str:
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    return lines[-1][:200] if lines else fallback
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "version": "1.1.0",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "yt_dlp": shutil.which("yt-dlp") is not None,
+        "cookies_configured": bool(os.environ.get("YTDLP_COOKIES_B64", "").strip()),
+        "presets": list(PRESETS.keys()),
+    }
+
+
+@app.get("/api/video/search")
+def search_youtube(
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(8, ge=1, le=15),
+):
+    errors = []
+    for name, fn in [
+        ("innertube", search_via_innertube),
+        ("yt_html", search_via_yt_html),
+        ("yt_dlp", search_via_ytdlp),
+    ]:
+        try:
+            items = fn(q, limit)
+            if items:
+                return {"query": q, "source": name, "count": len(items), "results": items}
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    raise HTTPException(
+        status_code=502,
+        detail="Không tìm được video YouTube (" + "; ".join(errors)[:240] + ")",
+    )
+
+
+@app.get("/api/video/download")
+def download_avi(
+    background_tasks: BackgroundTasks,
+    v: str = Query(...),
+    preset: str = Query("hd", pattern="^(hd|smooth)$"),
+    title: str = Query("video"),
+    start: int = Query(0, ge=0, le=36000),
+):
+    vid = validate_vid(v)
+    url = f"https://www.youtube.com/watch?v={vid}"
+
+    tmpdir = tempfile.mkdtemp(prefix="esp32_avi_")
+    raw_path = os.path.join(tmpdir, "src.mp4")
+    avi_path = os.path.join(tmpdir, "out.avi")
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
-            return None
-        data = json.loads(proc.stdout)
-        entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
-        if not entries:
-            return None
-
-        best_entry = None
-        best_score = -9999.0
-        for idx, entry in enumerate(entries):
-            sc = _score_candidate(entry, query, idx)
-            if sc > best_score:
-                best_score = sc
-                best_entry = entry
-
-        if not best_entry or best_score <= -4000.0:
-            return None
-
-        url = best_entry.get("webpage_url") or best_entry.get("url")
-        if url and url.startswith(("http://", "https://")):
-            return url
-        vid = best_entry.get("id")
-        if vid and search_prefix == "ytsearch":
-            return f"https://www.youtube.com/watch?v={vid}"
-    except Exception:
-        return None
-    return None
-
-
-def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
-    """
-    Tim va tai nhac/audio:
-    - Neu query la URL (http/https): tai truc tiep URL do.
-    - Neu tim theo ten: quet nhanh top 6 ket qua de chon ban goc (tranh remix/tiktok),
-      sau do tai dung 1 bai da chon.
-    """
-    is_url = query.lower().startswith(("http://", "https://"))
-    sc_fmt = "http_mp3_1_0/http_mp3_0_0/bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best"
-    js_args = _js_runtime_args()
-
-    yt_extra_base = ["-f", "bestaudio/best"] + js_args
-    if not HAS_YT_COOKIES:
-        yt_extra_base.extend(["--extractor-args", "youtube:player_client=android_vr,tv_embedded"])
-
-    attempts: list[tuple[str, str, list[str], int]] = []
-    if is_url:
-        url_extra = ["-f", f"{sc_fmt}/bestaudio/best"] + js_args
-        attempts.append(("direct_url", query, url_extra, 60))
-    else:
-        ascii_q = strip_vi_accents(query)
-
-        if HAS_YT_COOKIES:
-            yt_picked = _pick_best_url("ytsearch", query, use_cookies=True, timeout_sec=18)
-            if yt_picked:
-                attempts.append(("youtube", yt_picked, yt_extra_base, 50))
-            else:
-                attempts.append(("youtube", f"ytsearch2:{query}", ["--max-downloads", "1"] + yt_extra_base, 50))
-
-            attempts.append(("soundcloud", f"scsearch2:{query}", ["--max-downloads", "1", "-f", sc_fmt], 35))
-            if ascii_q.lower() != query.lower():
-                attempts.append(("soundcloud_ascii", f"scsearch2:{ascii_q}", ["--max-downloads", "1", "-f", sc_fmt], 35))
-        else:
-            sc_picked = _pick_best_url("scsearch", query, use_cookies=False, timeout_sec=15)
-            if sc_picked:
-                attempts.append(("soundcloud", sc_picked, ["-f", sc_fmt], 35))
-            else:
-                attempts.append(("soundcloud", f"scsearch2:{query}", ["--max-downloads", "1", "-f", sc_fmt], 35))
-            if ascii_q.lower() != query.lower():
-                attempts.append(("soundcloud_ascii", f"scsearch2:{ascii_q}", ["--max-downloads", "1", "-f", sc_fmt], 35))
-            attempts.append(("youtube", f"ytsearch2:{query}", ["--max-downloads", "1"] + yt_extra_base, 50))
-
-    errors: list[str] = []
-
-    for source_name, target_spec, extra_args, timeout_sec in attempts:
-        tmp_stem = CACHE_DIR / f"tmp_{out_mp3.stem}_{source_name}"
-        for f in CACHE_DIR.glob(f"{tmp_stem.name}.*"):
-            try:
-                f.unlink()
-            except OSError:
-                pass
-
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--ignore-errors",
-            "--force-ipv4",
-            "--socket-timeout", "12",
-            "--retries", "2",
-            "--fragment-retries", "2",
-            "--concurrent-fragments", "4",
-            "--match-filter", f"duration <= {MAX_DURATION_SEC}",
-            "--print-json",
-            "-o", f"{tmp_stem}.%(ext)s",
-        ]
-        if INSECURE_SSL:
-            cmd.append("--no-check-certificates")
-        if (source_name == "youtube" or is_url) and COOKIES_PATH.exists():
-            cmd.extend(["--cookies", str(COOKIES_PATH)])
-        cmd.extend(extra_args)
-        cmd.append(target_spec)
-
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-            downloaded = [
-                f for f in CACHE_DIR.glob(f"{tmp_stem.name}.*")
-                if f.is_file()
-                and f.stat().st_size > 4096
-                and not f.name.endswith((".part", ".ytdl", ".json"))
+        last_err = ""
+        downloaded = False
+        for clients in ("tv_embedded,web", "android,web", None):
+            dl_cmd = ytdlp_base_args(clients) + [
+                "-f", "best[height<=360][ext=mp4]/best[height<=360]/worst",
+                "-o", raw_path,
+                url,
             ]
-            if proc.returncode in (0, 101) and downloaded:
-                src_file = downloaded[0]
-                title, artist, duration = _parse_ytdlp_json(proc.stdout, query)
+            dl = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=120)
+            if dl.returncode == 0 and os.path.exists(raw_path):
+                downloaded = True
+                break
+            last_err = short_err(dl.stderr, "Không tải được nguồn YouTube")
 
-                if src_file.suffix.lower() == ".mp3":
-                    shutil.move(str(src_file), str(out_mp3))
-                else:
-                    conv_mp3 = tmp_stem.with_suffix(".converted.mp3")
-                    if not _convert_to_mp3(src_file, conv_mp3, timeout_sec=55):
-                        errors.append(f"{source_name}: loi ffmpeg")
-                        continue
-                    shutil.move(str(conv_mp3), str(out_mp3))
+        if not downloaded:
+            raise HTTPException(status_code=502, detail=f"Không tải được nguồn YouTube: {last_err}")
 
-                return {
-                    "title": title,
-                    "artist": artist,
-                    "duration": duration,
-                    "source": "soundcloud" if source_name.startswith("soundcloud") else source_name,
-                    "bytes": out_mp3.stat().st_size,
-                }
+        ff_cmd = build_ffmpeg_avi_cmd(raw_path, avi_path, preset, pipe_out=False, start_sec=start)
+        ff = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=180)
+        if ff.returncode != 0 or not os.path.exists(avi_path):
+            raise HTTPException(status_code=500, detail=f"Lỗi chuyển đổi FFmpeg: {short_err(ff.stderr, 'ffmpeg error')}")
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
 
-            stderr_tail = (proc.stderr or "").strip().splitlines()
-            if stderr_tail:
-                err_msg = stderr_tail[-1]
-            elif proc.returncode == 0:
-                err_msg = "khong tim thay bai phu hop (hoac bai dai hon gioi han thoi luong)"
-            else:
-                err_msg = f"yt-dlp exit {proc.returncode}"
-            errors.append(f"{source_name}: {err_msg}")
-        except subprocess.TimeoutExpired:
-            errors.append(f"{source_name}: het thoi gian tai ({timeout_sec}s)")
-        except Exception as e:
-            errors.append(f"{source_name}: {e}")
+    filename = sanitize_filename(title)
+    background_tasks.add_task(shutil.rmtree, tmpdir, True)
+    return FileResponse(
+        avi_path,
+        media_type="video/x-msvideo",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "X-Video-Title-UTF8": quote(title or vid),
+            "X-Video-Start-Sec": str(start),
+        },
+    )
+
+
+@app.get("/api/video/stream")
+def stream_avi(
+    v: str = Query(...),
+    preset: str = Query("smooth", pattern="^(hd|smooth)$"),
+    start: int = Query(0, ge=0, le=36000),
+):
+    vid = validate_vid(v)
+    url = f"https://www.youtube.com/watch?v={vid}"
+
+    direct_url = ""
+    last_err = ""
+    for clients in ("tv_embedded,web", "android,web", None):
+        get_url = subprocess.run(
+            ytdlp_base_args(clients) + ["-g", "-f", "best[height<=360]/worst", url],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if get_url.returncode == 0 and get_url.stdout.strip():
+            direct_url = get_url.stdout.strip().splitlines()[0]
+            break
+        last_err = short_err(get_url.stderr, "Không lấy được luồng YouTube")
+
+    if not direct_url:
+        raise HTTPException(status_code=502, detail=f"Không lấy được luồng YouTube: {last_err}")
+
+    ff_cmd = build_ffmpeg_avi_cmd(direct_url, "", preset, pipe_out=True, start_sec=start)
+
+    def iter_stream():
+        proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE)
+        try:
+            while True:
+                chunk = proc.stdout.read(32768)
+                if not chunk:
+                    break
+                yield chunk
         finally:
-            for f in CACHE_DIR.glob(f"{tmp_stem.name}.*"):
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+            proc.kill()
+            proc.wait()
 
-    detail = " | ".join(errors) if errors else "Khong tim thay bai hat phu hop."
-    raise RuntimeError(f"Không tải được bài hát ({detail})")
-
-
-def ensure_track_mp3(query: str) -> tuple[str, Path, dict]:
-    tid = make_track_id(query)
-    mp3_path = CACHE_DIR / f"{tid}.mp3"
-    with CACHE_LOCK:
-        if mp3_path.exists() and mp3_path.stat().st_size > 4096:
-            mp3_path.touch()
-            meta = TRACK_META.get(tid, {
-                "title": query,
-                "artist": "",
-                "duration": 0,
-                "source": "cache",
-                "bytes": mp3_path.stat().st_size,
-            })
-            return tid, mp3_path, meta
-
-    meta = run_ytdlp_search_download(query, mp3_path)
-    with CACHE_LOCK:
-        TRACK_META[tid] = meta
-        cleanup_cache_locked()
-    return tid, mp3_path, meta
+    return StreamingResponse(
+        iter_stream(),
+        media_type="video/x-msvideo",
+        headers={"X-Video-Start-Sec": str(start)},
+    )
 
 
-TEST_HTML = r"""<!DOCTYPE html>
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """<!doctype html>
 <html lang="vi">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Xiaozhi Music API · ESP32-S3</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YouTube sang AVI cho ESP32-S3</title>
 <style>
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0B1120; color: #F1F5F9; padding: 20px; }
-  .wrap { max-width: 560px; margin: 0 auto; background: #131C31; border: 1px solid #263554; border-radius: 18px; padding: 20px; }
-  h2 { margin: 0 0 8px; color: #38BDF8; }
-  p { color: #94A3B8; font-size: 14px; line-height: 1.5; }
-  .row { display: flex; gap: 8px; margin-top: 14px; }
-  input { flex: 1; padding: 12px; border-radius: 12px; border: 1px solid #263554; background: #090E1A; color: #fff; font-size: 15px; }
-  button { padding: 12px 18px; border: none; border-radius: 12px; background: linear-gradient(135deg, #0284C7, #4F46E5); color: #fff; font-weight: 600; cursor: pointer; }
-  button:disabled { opacity: 0.5; }
-  .box { margin-top: 14px; padding: 12px; border-radius: 12px; background: #090E1A; border: 1px solid #263554; font-size: 13px; }
-  code { color: #38BDF8; word-break: break-all; }
-  audio { width: 100%; margin-top: 12px; }
+  body{font-family:system-ui,sans-serif;background:#FFF0F5;color:#4A1D33;margin:0;padding:18px}
+  .wrap{max-width:720px;margin:auto}
+  h2{color:#DB2777;margin:0 0 12px}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  input,select,button{padding:10px 14px;border-radius:12px;border:1px solid #F9A8D4;font-size:15px}
+  input{flex:1;min-width:200px}
+  button{background:#EC4899;color:#fff;border:none;cursor:pointer;font-weight:600}
+  button:hover{background:#DB2777}
+  .card{display:flex;gap:12px;background:#fff;border:1px solid #FBCFE8;border-radius:14px;padding:10px;margin-bottom:10px;align-items:center}
+  .card img{width:120px;height:68px;object-fit:cover;border-radius:8px;flex-shrink:0}
+  .info{flex:1;min-width:0}
+  .title{font-weight:600;margin-bottom:4px;word-break:break-word}
+  .meta{font-size:13px;color:#9D4D72;margin-bottom:8px}
+  .btn-dl{display:inline-block;background:#F472B6;color:#fff;text-decoration:none;padding:6px 12px;border-radius:10px;font-size:13px;font-weight:600}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h2>🎵 Xiaozhi Music & Audio API v1.5</h2>
-  <p>Server đang hoạt động! Tự động ưu tiên bản gốc (tránh remix/TikTok trừ khi bạn gõ "remix").</p>
-  <div class="row">
-    <input id="q" placeholder="Tên bài hát, audio hoặc link https://..." onkeydown="if(event.key==='Enter')searchSong()" />
-    <button id="btn" onclick="searchSong()">Tìm & Phát</button>
+  <h2>Tìm YouTube &amp; chuyển AVI cho ESP32-S3</h2>
+  <div class="bar">
+    <input id="q" placeholder="Nhập tên video YouTube..." onkeydown="if(event.key==='Enter')go()">
+    <select id="preset">
+      <option value="hd">480x320 · 30fps (Nét)</option>
+      <option value="smooth">320x214 · 30fps (Siêu mượt)</option>
+    </select>
+    <button onclick="go()">Tìm kiếm</button>
   </div>
-  <div class="box" id="status">Sẵn sàng. API endpoint cho ESP32: <code id="apiUrl"></code></div>
-  <audio id="player" controls style="display:none;"></audio>
+  <div id="status"></div>
+  <div id="list"></div>
 </div>
 <script>
-document.getElementById('apiUrl').textContent = location.origin + '/api/play?q=';
-async function searchSong() {
+function esc(s){
+  return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+async function go(){
   const q = document.getElementById('q').value.trim();
-  if (!q) return;
-  const btn = document.getElementById('btn');
-  const st = document.getElementById('status');
-  const pl = document.getElementById('player');
-  btn.disabled = true;
-  st.textContent = 'Đang tìm bản gốc và tải MP3 128kbps... (mất 5-15 giây)';
-  try {
-    const r = await fetch('/api/search?q=' + encodeURIComponent(q));
-    const d = await r.json();
-    if (!d.ok) throw new Error(d.error || 'Lỗi tìm nhạc');
-    st.innerHTML = `<b>${d.title}</b> (${d.source}, ${(d.bytes/1024/1024).toFixed(2)} MB)<br>Link stream: <code>${location.origin}${d.stream_url}</code>`;
-    pl.style.display = 'block';
-    pl.src = d.stream_url;
-    pl.play().catch(() => {});
-  } catch (e) {
-    st.textContent = 'Lỗi: ' + e.message;
-  } finally {
-    btn.disabled = false;
+  if(!q) return;
+  const preset = document.getElementById('preset').value;
+  document.getElementById('status').textContent = 'Đang tìm trên YouTube...';
+  document.getElementById('list').innerHTML = '';
+  try{
+    const r = await fetch('/api/video/search?q=' + encodeURIComponent(q));
+    const d = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    document.getElementById('status').textContent = 'Tìm thấy ' + (d.count || 0) + ' video:';
+    const box = document.getElementById('list');
+    (d.results || []).forEach(v => {
+      const dl = '/api/video/download?v=' + encodeURIComponent(v.id)
+               + '&preset=' + encodeURIComponent(preset)
+               + '&title=' + encodeURIComponent(v.title);
+      const el = document.createElement('div');
+      el.className = 'card';
+      el.innerHTML = `<img src="${esc(v.thumbnail)}" alt=""><div class="info">
+        <div class="title">${esc(v.title)}</div>
+        <div class="meta">${esc(v.channel)} · ${esc(v.duration_text)}</div>
+        <a class="btn-dl" href="${dl}">Tải AVI cho ESP32-S3</a>
+      </div>`;
+      box.appendChild(el);
+    });
+  }catch(e){
+    document.getElementById('status').textContent = 'Lỗi tìm kiếm: ' + e.message;
   }
 }
 </script>
 </body>
-</html>
-"""
-
-
-class MusicAPIHandler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {self.client_address[0]} - {fmt % args}\n")
-        sys.stdout.flush()
-
-    def _send_json(self, obj: dict, status: int = 200):
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _stream_mp3(self, mp3_path: Path, title: str = ""):
-        size = mp3_path.stat().st_size
-        self.send_response(200)
-        self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Content-Length", str(size))
-        self.send_header("Accept-Ranges", "none")
-        if title:
-            self.send_header("X-Track-Title-UTF8", urllib.parse.quote(title[:100], safe=""))
-            folded = unicodedata.normalize("NFKD", title.replace("đ", "d").replace("Đ", "D"))
-            safe_title = folded.encode("ascii", errors="ignore").decode("ascii")[:80]
-            if safe_title:
-                self.send_header("X-Track-Title", safe_title)
-        self.end_headers()
-        with mp3_path.open("rb") as f:
-            while True:
-                chunk = f.read(16384)
-                if not chunk:
-                    break
-                try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    break
-
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-        qs = urllib.parse.parse_qs(parsed.query)
-
-        if path in ("/", "/index.html"):
-            data = TEST_HTML.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-            return
-
-        if path == "/api/ping":
-            self._send_json({
-                "ok": True,
-                "service": "xiaozhi-music-api",
-                "version": "1.5.0",
-                "has_yt_cookies": HAS_YT_COOKIES,
-                "has_deno": HAS_DENO,
-                "has_node": HAS_NODE,
-            })
-            return
-
-        if path == "/api/search":
-            q = (qs.get("q", [""])[0] or "").strip()
-            if not q:
-                self._send_json({"ok": False, "error": "Thiếu tham số q (tên bài hát)."}, 400)
-                return
-            try:
-                tid, mp3_path, meta = ensure_track_mp3(q)
-                self._send_json({
-                    "ok": True,
-                    "id": tid,
-                    "title": meta["title"],
-                    "artist": meta["artist"],
-                    "duration": meta["duration"],
-                    "source": meta["source"],
-                    "bytes": meta["bytes"],
-                    "stream_url": f"/api/stream?id={tid}",
-                })
-            except Exception as e:
-                self._send_json({"ok": False, "error": str(e)}, 500)
-            return
-
-        if path == "/api/play":
-            q = (qs.get("q", [""])[0] or "").strip()
-            if not q:
-                self._send_json({"ok": False, "error": "Thiếu tham số q."}, 400)
-                return
-            try:
-                tid, mp3_path, meta = ensure_track_mp3(q)
-                self._stream_mp3(mp3_path, meta.get("title", q))
-            except Exception as e:
-                self._send_json({"ok": False, "error": str(e)}, 500)
-            return
-
-        if path == "/api/stream":
-            tid = re.sub(r"[^a-f0-9]", "", (qs.get("id", [""])[0] or "").lower())
-            mp3_path = CACHE_DIR / f"{tid}.mp3"
-            if tid and mp3_path.exists():
-                meta = TRACK_META.get(tid, {})
-                self._stream_mp3(mp3_path, meta.get("title", tid))
-            else:
-                self.send_error(HTTPStatus.NOT_FOUND, "Track not found in cache")
-            return
-
-        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-
-
-def main():
-    port = int(os.environ.get("PORT", "7860"))
-    print(f"Xiaozhi Music API Cloud v1.5 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES}, DENO={HAS_DENO})")
-    server = ThreadingHTTPServer(("0.0.0.0", port), MusicAPIHandler)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        server.server_close()
-
-
-if __name__ == "__main__":
-    main()
+</html>"""
