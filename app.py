@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xiaozhi Music API Cloud v1.4 (cho ESP32-S3 ES3C35P)
+Xiaozhi Music API Cloud v1.5 (cho ESP32-S3 ES3C35P)
 - Chay 24/7 mien phi tren Render ($PORT) hoac Hugging Face Spaces (Docker, port 7860).
-- Da kiem thu thuc te voi yt-dlp[default] 2026 + Deno 2.x + YT_COOKIES:
-  + Giai ma JS challenge YouTube bang Deno 2.x (--js-runtimes deno), tai am thanh YouTube trong ~2-5 giay.
-  + Ho tro tim kiem YouTube, SoundCloud (du phong) va dan link truc tiep (https://...).
-  + Chuyen doi MP3 128kbps 44.1kHz chuan cho ESP32-S3 + bo nho dem cache.
-  + Giu nguyen ten bai tieng Viet co dau (X-Track-Title-UTF8).
+- Tinh nang chon ban goc thong minh (v1.5):
+  + Quet nhanh metadata top 6 ket qua (khong tai file), tu dong loai/ha diem cac ban
+    remix, vinahouse, tiktok, speed up, nightcore, karaoke, beat, slowed, cover, mashup
+    (tru khi nguoi dung chu dong go tu khoa do trong ten bai).
+  + Uu tien ban goc / Official / MV / Audio / Lyric / Vietsub va bo qua video Shorts (<30s).
+- Giai ma JS challenge YouTube bang Deno 2.x (--js-runtimes deno) + YT_COOKIES.
+- Ho tro dan link truc tiep (https://...) va giu nguyen tieng Viet co dau (X-Track-Title-UTF8).
 """
 
 import hashlib
@@ -30,6 +32,7 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_CACHE_FILES = 20
 MP3_BITRATE = os.environ.get("MP3_BITRATE", "128k")
 MAX_DURATION_SEC = int(os.environ.get("MAX_DURATION_SEC", "600"))  # Toi da 10 phut/bai
+MIN_DURATION_SEC = int(os.environ.get("MIN_DURATION_SEC", "35"))   # Bo qua video Shorts < 35s
 INSECURE_SSL = os.environ.get("YTDLP_NO_CHECK_CERT", "").strip() == "1"
 
 COOKIES_PATH = Path("/tmp/yt_cookies.txt")
@@ -42,6 +45,21 @@ HAS_NODE = shutil.which("node") is not None
 
 CACHE_LOCK = threading.Lock()
 TRACK_META: dict[str, dict] = {}
+
+# Cac tu khoa thuong la ban che/remix — se bi ha diem neu nguoi dung KHONG go trong query
+AVOID_KEYWORDS = [
+    "remix", "vinahouse", "tiktok", "tik tok", "hot trend",
+    "speed up", "sped up", "nightcore", "slowed", "reverb",
+    "karaoke", "beat", "instrumental", "mashup", "nonstop",
+    "dj ", " 8d", "8d ", "cover", "live", "lofi", "piano version",
+    "guitar version", "nhac che", "nhạc chế", "parody",
+]
+
+# Cac tu khoa uu tien ban goc / audio chinh thuc
+PREFER_KEYWORDS = [
+    "official music video", "official mv", "official audio", "official video",
+    "official", "mv", "lyric", "lyrics", "vietsub", "audio",
+]
 
 
 def cleanup_cache_locked():
@@ -104,61 +122,146 @@ def _js_runtime_args() -> list[str]:
     return []
 
 
+def _score_candidate(entry: dict, query: str, idx: int) -> float:
+    """Cham diem ung vien tim kiem: uu tien ban goc, tranh remix/tiktok/shorts neu khong yeu cau."""
+    title_raw = (entry.get("title") or "").lower()
+    title_ascii = strip_vi_accents(title_raw)
+    uploader = (entry.get("uploader") or entry.get("channel") or "").lower()
+    q_raw = query.lower()
+    q_ascii = strip_vi_accents(q_raw)
+    dur = entry.get("duration")
+
+    # Loai ngay neu thoi luong ngoai pham vi (qua dai hoac qua ngan kieu Shorts)
+    if isinstance(dur, (int, float)) and dur > 0:
+        if dur > MAX_DURATION_SEC:
+            return -10000.0
+        if dur < MIN_DURATION_SEC:
+            return -5000.0
+
+    # Diem nen theo thu tu ket qua (ket qua dau cao hon chut)
+    score = 100.0 - idx * 4.0
+
+    # Phat nang cac tu khoa remix/tiktok/karaoke... neu nguoi dung KHONG go chung
+    for kw in AVOID_KEYWORDS:
+        kw_clean = kw.strip()
+        user_asked = (kw_clean in q_raw) or (kw_clean in q_ascii)
+        in_title = (kw in title_raw) or (kw in title_ascii)
+        if in_title and not user_asked:
+            score -= 65.0
+        elif in_title and user_asked:
+            score += 35.0
+
+    # Cong diem cho ban goc / Official / MV / Audio / kenh Topic-VEVO
+    for kw in PREFER_KEYWORDS:
+        if kw in title_raw or kw in title_ascii:
+            score += 18.0
+            break
+
+    if uploader.endswith("- topic") or "official" in uploader or "vevo" in uploader:
+        score += 22.0
+
+    # Uu tien do dai pho bien cua 1 bai hat (2 - 6 phut)
+    if isinstance(dur, (int, float)) and 120 <= dur <= 390:
+        score += 10.0
+
+    return score
+
+
+def _pick_best_url(search_prefix: str, query: str, use_cookies: bool, timeout_sec: int = 18) -> str | None:
+    """
+    Quet nhanh metadata top 6 ket qua (--flat-playlist --dump-single-json, khong tai file)
+    de chon dung URL ban goc thay vi ban remix.
+    """
+    cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--force-ipv4",
+        "--socket-timeout", "10",
+    ]
+    if INSECURE_SSL:
+        cmd.append("--no-check-certificates")
+    if use_cookies and COOKIES_PATH.exists():
+        cmd.extend(["--cookies", str(COOKIES_PATH)])
+    cmd.append(f"{search_prefix}6:{query}")
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        data = json.loads(proc.stdout)
+        entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+        if not entries:
+            return None
+
+        best_entry = None
+        best_score = -9999.0
+        for idx, entry in enumerate(entries):
+            sc = _score_candidate(entry, query, idx)
+            if sc > best_score:
+                best_score = sc
+                best_entry = entry
+
+        if not best_entry or best_score <= -4000.0:
+            return None
+
+        url = best_entry.get("webpage_url") or best_entry.get("url")
+        if url and url.startswith(("http://", "https://")):
+            return url
+        vid = best_entry.get("id")
+        if vid and search_prefix == "ytsearch":
+            return f"https://www.youtube.com/watch?v={vid}"
+    except Exception:
+        return None
+    return None
+
+
 def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
     """
     Tim va tai nhac/audio:
     - Neu query la URL (http/https): tai truc tiep URL do.
-    - Neu CO YT_COOKIES: thu YouTube truoc (dung client mac dinh + Deno EJS), roi SoundCloud.
-    - Neu KHONG CO YT_COOKIES: thu SoundCloud truoc, roi YouTube.
+    - Neu tim theo ten: quet nhanh top 6 ket qua de chon ban goc (tranh remix/tiktok),
+      sau do tai dung 1 bai da chon.
     """
     is_url = query.lower().startswith(("http://", "https://"))
     sc_fmt = "http_mp3_1_0/http_mp3_0_0/bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best"
     js_args = _js_runtime_args()
 
-    yt_extra = ["--max-downloads", "1", "-f", "bestaudio/best"] + js_args
+    yt_extra_base = ["-f", "bestaudio/best"] + js_args
     if not HAS_YT_COOKIES:
-        yt_extra.extend(["--extractor-args", "youtube:player_client=android_vr,tv_embedded"])
+        yt_extra_base.extend(["--extractor-args", "youtube:player_client=android_vr,tv_embedded"])
 
     attempts: list[tuple[str, str, list[str], int]] = []
     if is_url:
         url_extra = ["-f", f"{sc_fmt}/bestaudio/best"] + js_args
         attempts.append(("direct_url", query, url_extra, 60))
     else:
-        sc_main = (
-            "soundcloud",
-            f"scsearch2:{query}",
-            ["--max-downloads", "1", "-f", sc_fmt],
-            35,
-        )
         ascii_q = strip_vi_accents(query)
-        sc_ascii = (
-            "soundcloud_ascii",
-            f"scsearch2:{ascii_q}",
-            ["--max-downloads", "1", "-f", sc_fmt],
-            35,
-        ) if ascii_q.lower() != query.lower() else None
-
-        yt_main = (
-            "youtube",
-            f"ytsearch2:{query}",
-            yt_extra,
-            50,
-        )
 
         if HAS_YT_COOKIES:
-            attempts.append(yt_main)
-            attempts.append(sc_main)
-            if sc_ascii:
-                attempts.append(sc_ascii)
+            yt_picked = _pick_best_url("ytsearch", query, use_cookies=True, timeout_sec=18)
+            if yt_picked:
+                attempts.append(("youtube", yt_picked, yt_extra_base, 50))
+            else:
+                attempts.append(("youtube", f"ytsearch2:{query}", ["--max-downloads", "1"] + yt_extra_base, 50))
+
+            attempts.append(("soundcloud", f"scsearch2:{query}", ["--max-downloads", "1", "-f", sc_fmt], 35))
+            if ascii_q.lower() != query.lower():
+                attempts.append(("soundcloud_ascii", f"scsearch2:{ascii_q}", ["--max-downloads", "1", "-f", sc_fmt], 35))
         else:
-            attempts.append(sc_main)
-            if sc_ascii:
-                attempts.append(sc_ascii)
-            attempts.append(yt_main)
+            sc_picked = _pick_best_url("scsearch", query, use_cookies=False, timeout_sec=15)
+            if sc_picked:
+                attempts.append(("soundcloud", sc_picked, ["-f", sc_fmt], 35))
+            else:
+                attempts.append(("soundcloud", f"scsearch2:{query}", ["--max-downloads", "1", "-f", sc_fmt], 35))
+            if ascii_q.lower() != query.lower():
+                attempts.append(("soundcloud_ascii", f"scsearch2:{ascii_q}", ["--max-downloads", "1", "-f", sc_fmt], 35))
+            attempts.append(("youtube", f"ytsearch2:{query}", ["--max-downloads", "1"] + yt_extra_base, 50))
 
     errors: list[str] = []
 
-    for source_name, search_spec, extra_args, timeout_sec in attempts:
+    for source_name, target_spec, extra_args, timeout_sec in attempts:
         tmp_stem = CACHE_DIR / f"tmp_{out_mp3.stem}_{source_name}"
         for f in CACHE_DIR.glob(f"{tmp_stem.name}.*"):
             try:
@@ -185,7 +288,7 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
         if (source_name == "youtube" or is_url) and COOKIES_PATH.exists():
             cmd.extend(["--cookies", str(COOKIES_PATH)])
         cmd.extend(extra_args)
-        cmd.append(search_spec)
+        cmd.append(target_spec)
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
@@ -195,7 +298,6 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
                 and f.stat().st_size > 4096
                 and not f.name.endswith((".part", ".ytdl", ".json"))
             ]
-            # Exit code 101 la MaxDownloadsReached khi --max-downloads 1 thanh cong
             if proc.returncode in (0, 101) and downloaded:
                 src_file = downloaded[0]
                 title, artist, duration = _parse_ytdlp_json(proc.stdout, query)
@@ -284,8 +386,8 @@ TEST_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h2>🎵 Xiaozhi Music & Audio API v1.4</h2>
-  <p>Server đang hoạt động! Nhập tên bài hát/audio bất kỳ hoặc dán link YouTube/SoundCloud để xuất luồng MP3 128kbps chuẩn cho ESP32-S3 ES3C35P.</p>
+  <h2>🎵 Xiaozhi Music & Audio API v1.5</h2>
+  <p>Server đang hoạt động! Tự động ưu tiên bản gốc (tránh remix/TikTok trừ khi bạn gõ "remix").</p>
   <div class="row">
     <input id="q" placeholder="Tên bài hát, audio hoặc link https://..." onkeydown="if(event.key==='Enter')searchSong()" />
     <button id="btn" onclick="searchSong()">Tìm & Phát</button>
@@ -302,7 +404,7 @@ async function searchSong() {
   const st = document.getElementById('status');
   const pl = document.getElementById('player');
   btn.disabled = true;
-  st.textContent = 'Đang tìm và tải MP3 128kbps... (mất 5-15 giây)';
+  st.textContent = 'Đang tìm bản gốc và tải MP3 128kbps... (mất 5-15 giây)';
   try {
     const r = await fetch('/api/search?q=' + encodeURIComponent(q));
     const d = await r.json();
@@ -378,7 +480,7 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "service": "xiaozhi-music-api",
-                "version": "1.4.0",
+                "version": "1.5.0",
                 "has_yt_cookies": HAS_YT_COOKIES,
                 "has_deno": HAS_DENO,
                 "has_node": HAS_NODE,
@@ -433,7 +535,7 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", "7860"))
-    print(f"Xiaozhi Music API Cloud v1.4 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES}, DENO={HAS_DENO})")
+    print(f"Xiaozhi Music API Cloud v1.5 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES}, DENO={HAS_DENO})")
     server = ThreadingHTTPServer(("0.0.0.0", port), MusicAPIHandler)
     try:
         server.serve_forever()
