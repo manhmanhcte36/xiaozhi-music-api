@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xiaozhi Music API Cloud v1.2 (cho ESP32-S3 ES3C35P)
+Xiaozhi Music API Cloud v1.3 (cho ESP32-S3 ES3C35P)
 - Chay 24/7 mien phi tren Render ($PORT) hoac Hugging Face Spaces (Docker, port 7860).
-- Toi uu cho Render Free Tier (0.1 vCPU):
-  + SoundCloud: tim top 5 ket qua (scsearch5 + --max-downloads 1) de tranh bi bo qua bai dai >10p
-    hoac bai Go+ preview, va tu dong thu lai khong dau neu ten tieng Viet co dau khong ra ket qua.
-  + Uu tien tai truc tiep MP3 goc (http_mp3_1_0) khong can ffmpeg re-encode.
-  + Ho tro dan link truc tiep (https://...) tu SoundCloud/YouTube/audio URL.
-  + Ho tro bien moi truong YT_COOKIES de mo khoa YouTube tren IP cloud.
-  + Ho tro X-Track-Title-UTF8 giu nguyen tieng Viet co dau khi luu the nho tren ESP32-S3.
+- Sua loi YouTube "Requested format is not available" khi dung YT_COOKIES:
+  + Khong ep android_vr/ios khi co cookies (vi 2 client nay khong ho tro cookies).
+  + Bat --js-runtimes node (ket hop nodejs trong Dockerfile + yt-dlp[default]) de giai ma dinh dang YouTube 2026.
+  + Dung -f bestaudio/best linh hoat, tranh bi tu choi format.
+- Toi uu SoundCloud du phong (scsearch2 + http_mp3_1_0) tranh treo 55s x 2.
+- Ho tro dan link truc tiep (https://...) va giu nguyen tieng Viet co dau (X-Track-Title-UTF8).
 """
 
 import hashlib
@@ -37,6 +36,8 @@ COOKIES_PATH = Path("/tmp/yt_cookies.txt")
 HAS_YT_COOKIES = bool(os.environ.get("YT_COOKIES", "").strip())
 if HAS_YT_COOKIES:
     COOKIES_PATH.write_text(os.environ["YT_COOKIES"], encoding="utf-8")
+
+HAS_NODE = shutil.which("node") is not None
 
 CACHE_LOCK = threading.Lock()
 TRACK_META: dict[str, dict] = {}
@@ -95,47 +96,47 @@ def _convert_to_mp3(src_file: Path, dst_mp3: Path, timeout_sec: int = 50) -> boo
 
 def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
     """
-    Tim va tai nhac/audio toi uu cho Cloud Free Tier:
+    Tim va tai nhac/audio:
     - Neu query la URL (http/https): tai truc tiep URL do.
-    - Neu CO YT_COOKIES: thu YouTube truoc, roi SoundCloud.
-    - Neu KHONG CO YT_COOKIES: thu SoundCloud (top 5 ket qua, lay bai hop le dau tien) truoc,
-      thu them ban khong dau neu co dau tieng Viet, cuoi cung moi thu YouTube.
+    - Neu CO YT_COOKIES: thu YouTube truoc (dung client mac dinh ho tro cookies + nodejs EJS),
+      sau do du phong SoundCloud.
+    - Neu KHONG CO YT_COOKIES: thu SoundCloud truoc, roi YouTube (android_vr).
     """
     is_url = query.lower().startswith(("http://", "https://"))
     sc_fmt = "http_mp3_1_0/http_mp3_0_0/bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best"
 
+    yt_extra = ["--max-downloads", "1", "-f", "bestaudio/best"]
+    if HAS_NODE:
+        yt_extra.extend(["--js-runtimes", "node"])
+    if not HAS_YT_COOKIES:
+        yt_extra.extend(["--extractor-args", "youtube:player_client=android_vr,tv_embedded"])
+
     attempts: list[tuple[str, str, list[str], int]] = []
     if is_url:
-        attempts.append((
-            "direct_url",
-            query,
-            ["-f", f"{sc_fmt}/bestaudio[ext=m4a]/bestaudio/best"],
-            60,
-        ))
+        url_extra = ["-f", f"{sc_fmt}/bestaudio/best"]
+        if HAS_NODE:
+            url_extra.extend(["--js-runtimes", "node"])
+        attempts.append(("direct_url", query, url_extra, 60))
     else:
         sc_main = (
             "soundcloud",
-            f"scsearch5:{query}",
+            f"scsearch2:{query}",
             ["--max-downloads", "1", "-f", sc_fmt],
-            55,
+            35,
         )
         ascii_q = strip_vi_accents(query)
         sc_ascii = (
             "soundcloud_ascii",
-            f"scsearch5:{ascii_q}",
+            f"scsearch2:{ascii_q}",
             ["--max-downloads", "1", "-f", sc_fmt],
-            55,
+            35,
         ) if ascii_q.lower() != query.lower() else None
 
         yt_main = (
             "youtube",
-            f"ytsearch3:{query}",
-            [
-                "--max-downloads", "1",
-                "--extractor-args", "youtube:player_client=android_vr,ios,mweb",
-                "-f", "bestaudio[ext=m4a]/bestaudio/best",
-            ],
-            45,
+            f"ytsearch2:{query}",
+            yt_extra,
+            50,
         )
 
         if HAS_YT_COOKIES:
@@ -165,7 +166,7 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
             "--no-warnings",
             "--ignore-errors",
             "--force-ipv4",
-            "--socket-timeout", "15",
+            "--socket-timeout", "12",
             "--retries", "2",
             "--fragment-retries", "2",
             "--concurrent-fragments", "4",
@@ -275,8 +276,8 @@ TEST_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h2>🎵 Xiaozhi Music & Audio API v1.2</h2>
-  <p>Server đang hoạt động! Nhập tên bài hát/audio bất kỳ hoặc dán link SoundCloud/YouTube để xuất luồng MP3 128kbps chuẩn cho ESP32-S3 ES3C35P.</p>
+  <h2>🎵 Xiaozhi Music & Audio API v1.3</h2>
+  <p>Server đang hoạt động! Nhập tên bài hát/audio bất kỳ hoặc dán link YouTube/SoundCloud để xuất luồng MP3 128kbps chuẩn cho ESP32-S3 ES3C35P.</p>
   <div class="row">
     <input id="q" placeholder="Tên bài hát, audio hoặc link https://..." onkeydown="if(event.key==='Enter')searchSong()" />
     <button id="btn" onclick="searchSong()">Tìm & Phát</button>
@@ -369,8 +370,9 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "service": "xiaozhi-music-api",
-                "version": "1.2.0",
+                "version": "1.3.0",
                 "has_yt_cookies": HAS_YT_COOKIES,
+                "has_node": HAS_NODE,
             })
             return
 
@@ -422,7 +424,7 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", "7860"))
-    print(f"Xiaozhi Music API Cloud v1.2 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES})")
+    print(f"Xiaozhi Music API Cloud v1.3 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES}, NODE={HAS_NODE})")
     server = ThreadingHTTPServer(("0.0.0.0", port), MusicAPIHandler)
     try:
         server.serve_forever()
