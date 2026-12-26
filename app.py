@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xiaozhi Music API Cloud v1.1 (cho ESP32-S3 ES3C35P)
+Xiaozhi Music API Cloud v1.2 (cho ESP32-S3 ES3C35P)
 - Chay 24/7 mien phi tren Render ($PORT) hoac Hugging Face Spaces (Docker, port 7860).
-- Toi uu toc do cho Render Free Tier (0.1 vCPU):
-  + Uu tien tai truc tiep MP3 progressive (http_mp3_1_0) tu SoundCloud KHONG can ffmpeg re-encode (~2-5 giay).
-  + Tu dong bo qua YouTube truoc neu chua co YT_COOKIES (tranh bi chan bot mat 20-30 giay tren IP cloud).
-  + Ho tro bien moi truong YT_COOKIES (tuy chon) de mo khoa tai nhac YouTube toc do cao.
+- Toi uu cho Render Free Tier (0.1 vCPU):
+  + SoundCloud: tim top 5 ket qua (scsearch5 + --max-downloads 1) de tranh bi bo qua bai dai >10p
+    hoac bai Go+ preview, va tu dong thu lai khong dau neu ten tieng Viet co dau khong ra ket qua.
+  + Uu tien tai truc tiep MP3 goc (http_mp3_1_0) khong can ffmpeg re-encode.
+  + Ho tro dan link truc tiep (https://...) tu SoundCloud/YouTube/audio URL.
+  + Ho tro bien moi truong YT_COOKIES de mo khoa YouTube tren IP cloud.
   + Ho tro X-Track-Title-UTF8 giu nguyen tieng Viet co dau khi luu the nho tren ESP32-S3.
 """
 
@@ -55,6 +57,12 @@ def make_track_id(query: str) -> str:
     return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
 
 
+def strip_vi_accents(text: str) -> str:
+    s = text.replace("đ", "d").replace("Đ", "D")
+    s = unicodedata.normalize("NFKD", s)
+    return "".join(ch for ch in s if not unicodedata.combining(ch)).strip()
+
+
 def _parse_ytdlp_json(stdout: str, fallback_title: str) -> tuple[str, str, int]:
     title = fallback_title
     artist = ""
@@ -73,7 +81,7 @@ def _parse_ytdlp_json(stdout: str, fallback_title: str) -> tuple[str, str, int]:
     return title, artist, duration
 
 
-def _convert_to_mp3(src_file: Path, dst_mp3: Path, timeout_sec: int = 45) -> bool:
+def _convert_to_mp3(src_file: Path, dst_mp3: Path, timeout_sec: int = 50) -> bool:
     """Chuyen file am thanh bat ky sang MP3 128kbps 44.1kHz bang ffmpeg."""
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -87,30 +95,60 @@ def _convert_to_mp3(src_file: Path, dst_mp3: Path, timeout_sec: int = 45) -> boo
 
 def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
     """
-    Tim va tai nhac toi uu cho Cloud Free Tier:
+    Tim va tai nhac/audio toi uu cho Cloud Free Tier:
+    - Neu query la URL (http/https): tai truc tiep URL do.
     - Neu CO YT_COOKIES: thu YouTube truoc, roi SoundCloud.
-    - Neu KHONG CO YT_COOKIES: thu SoundCloud (tai truc tiep MP3 128k khong re-encode) truoc,
-      sau do moi thu YouTube (tranh lang phi 20-30s cho YouTube chan bot).
+    - Neu KHONG CO YT_COOKIES: thu SoundCloud (top 5 ket qua, lay bai hop le dau tien) truoc,
+      thu them ban khong dau neu co dau tieng Viet, cuoi cung moi thu YouTube.
     """
-    sc_attempt = (
-        "soundcloud",
-        f"scsearch1:{query}",
-        [
-            "-f", "http_mp3_1_0/http_mp3_0_0/bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best",
-        ],
-        45,
-    )
-    yt_attempt = (
-        "youtube",
-        f"ytsearch1:{query}",
-        [
-            "--extractor-args", "youtube:player_client=android_vr,ios,mweb",
-            "-f", "bestaudio[ext=m4a]/bestaudio/best",
-        ],
-        40,
-    )
+    is_url = query.lower().startswith(("http://", "https://"))
+    sc_fmt = "http_mp3_1_0/http_mp3_0_0/bestaudio[ext=mp3][protocol^=http]/bestaudio[ext=mp3]/bestaudio/best"
 
-    attempts = [yt_attempt, sc_attempt] if HAS_YT_COOKIES else [sc_attempt, yt_attempt]
+    attempts: list[tuple[str, str, list[str], int]] = []
+    if is_url:
+        attempts.append((
+            "direct_url",
+            query,
+            ["-f", f"{sc_fmt}/bestaudio[ext=m4a]/bestaudio/best"],
+            60,
+        ))
+    else:
+        sc_main = (
+            "soundcloud",
+            f"scsearch5:{query}",
+            ["--max-downloads", "1", "-f", sc_fmt],
+            55,
+        )
+        ascii_q = strip_vi_accents(query)
+        sc_ascii = (
+            "soundcloud_ascii",
+            f"scsearch5:{ascii_q}",
+            ["--max-downloads", "1", "-f", sc_fmt],
+            55,
+        ) if ascii_q.lower() != query.lower() else None
+
+        yt_main = (
+            "youtube",
+            f"ytsearch3:{query}",
+            [
+                "--max-downloads", "1",
+                "--extractor-args", "youtube:player_client=android_vr,ios,mweb",
+                "-f", "bestaudio[ext=m4a]/bestaudio/best",
+            ],
+            45,
+        )
+
+        if HAS_YT_COOKIES:
+            attempts.append(yt_main)
+            attempts.append(sc_main)
+            if sc_ascii:
+                attempts.append(sc_ascii)
+        else:
+            attempts.append(sc_main)
+            if sc_ascii:
+                attempts.append(sc_ascii)
+            attempts.append(yt_main)
+
     errors: list[str] = []
 
     for source_name, search_spec, extra_args, timeout_sec in attempts:
@@ -125,6 +163,7 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
+            "--ignore-errors",
             "--force-ipv4",
             "--socket-timeout", "15",
             "--retries", "2",
@@ -134,7 +173,7 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
             "--print-json",
             "-o", f"{tmp_stem}.%(ext)s",
         ]
-        if source_name == "youtube" and COOKIES_PATH.exists():
+        if (source_name == "youtube" or is_url) and COOKIES_PATH.exists():
             cmd.extend(["--cookies", str(COOKIES_PATH)])
         cmd.extend(extra_args)
         cmd.append(search_spec)
@@ -143,19 +182,20 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
             downloaded = [
                 f for f in CACHE_DIR.glob(f"{tmp_stem.name}.*")
-                if f.is_file() and f.stat().st_size > 4096 and not f.name.endswith(".part")
+                if f.is_file()
+                and f.stat().st_size > 4096
+                and not f.name.endswith((".part", ".ytdl", ".json"))
             ]
-            if proc.returncode == 0 and downloaded:
+            # Exit code 101 la MaxDownloadsReached khi --max-downloads 1 thanh cong
+            if proc.returncode in (0, 101) and downloaded:
                 src_file = downloaded[0]
                 title, artist, duration = _parse_ytdlp_json(proc.stdout, query)
 
                 if src_file.suffix.lower() == ".mp3":
-                    # Da la MP3 goc (vd: SoundCloud http_mp3_1_0) -> dung thang, khong ton CPU re-encode!
                     shutil.move(str(src_file), str(out_mp3))
                 else:
-                    # Khong phai MP3 (m4a/opus/webm) -> chuyen nhanh sang MP3 128k
                     conv_mp3 = tmp_stem.with_suffix(".converted.mp3")
-                    if not _convert_to_mp3(src_file, conv_mp3, timeout_sec=45):
+                    if not _convert_to_mp3(src_file, conv_mp3, timeout_sec=50):
                         errors.append(f"{source_name}: loi ffmpeg")
                         continue
                     shutil.move(str(conv_mp3), str(out_mp3))
@@ -164,12 +204,17 @@ def run_ytdlp_search_download(query: str, out_mp3: Path) -> dict:
                     "title": title,
                     "artist": artist,
                     "duration": duration,
-                    "source": source_name,
+                    "source": "soundcloud" if source_name.startswith("soundcloud") else source_name,
                     "bytes": out_mp3.stat().st_size,
                 }
 
             stderr_tail = (proc.stderr or "").strip().splitlines()
-            err_msg = stderr_tail[-1] if stderr_tail else f"yt-dlp exit {proc.returncode}"
+            if stderr_tail:
+                err_msg = stderr_tail[-1]
+            elif proc.returncode == 0:
+                err_msg = "khong tim thay bai phu hop (hoac bai dai hon gioi han thoi luong)"
+            else:
+                err_msg = f"yt-dlp exit {proc.returncode}"
             errors.append(f"{source_name}: {err_msg}")
         except subprocess.TimeoutExpired:
             errors.append(f"{source_name}: het thoi gian tai ({timeout_sec}s)")
@@ -230,10 +275,10 @@ TEST_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h2>🎵 Xiaozhi Music API v1.1 (Cloud 24/7)</h2>
-  <p>Server đang hoạt động! Nhập tên bài hát bất kỳ để kiểm tra tìm kiếm và xuất luồng MP3 128kbps chuẩn cho ESP32-S3 ES3C35P.</p>
+  <h2>🎵 Xiaozhi Music & Audio API v1.2</h2>
+  <p>Server đang hoạt động! Nhập tên bài hát/audio bất kỳ hoặc dán link SoundCloud/YouTube để xuất luồng MP3 128kbps chuẩn cho ESP32-S3 ES3C35P.</p>
   <div class="row">
-    <input id="q" placeholder="Ví dụ: Sơn Tùng Lạc Trôi, Lofi chill..." onkeydown="if(event.key==='Enter')searchSong()" />
+    <input id="q" placeholder="Tên bài hát, audio hoặc link https://..." onkeydown="if(event.key==='Enter')searchSong()" />
     <button id="btn" onclick="searchSong()">Tìm & Phát</button>
   </div>
   <div class="box" id="status">Sẵn sàng. API endpoint cho ESP32: <code id="apiUrl"></code></div>
@@ -248,7 +293,7 @@ async function searchSong() {
   const st = document.getElementById('status');
   const pl = document.getElementById('player');
   btn.disabled = true;
-  st.textContent = 'Đang tìm và tải MP3 128kbps... (mất 2-8 giây)';
+  st.textContent = 'Đang tìm và tải MP3 128kbps... (mất 5-20 giây)';
   try {
     const r = await fetch('/api/search?q=' + encodeURIComponent(q));
     const d = await r.json();
@@ -324,7 +369,7 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "ok": True,
                 "service": "xiaozhi-music-api",
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "has_yt_cookies": HAS_YT_COOKIES,
             })
             return
@@ -377,7 +422,7 @@ class MusicAPIHandler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("PORT", "7860"))
-    print(f"Xiaozhi Music API Cloud v1.1 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES})")
+    print(f"Xiaozhi Music API Cloud v1.2 listening on 0.0.0.0:{port} (YT_COOKIES={HAS_YT_COOKIES})")
     server = ThreadingHTTPServer(("0.0.0.0", port), MusicAPIHandler)
     try:
         server.serve_forever()
