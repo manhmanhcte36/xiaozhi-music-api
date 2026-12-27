@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xiaozhi Media API Cloud v2.1 (Nhac v1.5 + Video AVI 30fps v1.2 + Auto-Sync Link Co Dinh)
+Xiaozhi Media API Cloud v2.1.1 (Nhac v1.5 + Video AVI 30fps v1.2.2 + Auto-Sync Link Co Dinh)
 - Chay 24/7 tren Render (lam tram co dinh + Nhac MP3) va tren Termux Android (stream YouTube AVI 30fps).
-- Tu dong dung tempfile.gettempdir() nen chay muot tren ca Linux/Render lan Termux Android (khong can sua /tmp).
-- Tinh nang dong bo link co dinh (v2.1):
-  + GET/POST /api/video/register?url=https://xxx.trycloudflare.com  (Termux tu dong bao link moi len Render)
-  + GET /api/video/endpoint                                         (ESP32 hoi Render de lay link Termux moi nhat)
-  + GET /video                                                      (Link co dinh tren trinh duyet -> tu chuyen huong sang Termux)
-  + GET /api/video/stream & /download tren Render: neu da co Termux dang ky -> tu chuyen huong 302 sang Termux!
+- Sua loi 403 Forbidden khi ffmpeg mo link googlevideo.com:
+  + Truyen dung User-Agent va HTTP headers tu yt-dlp (-J) sang ffmpeg + -reconnect.
+  + Kiem tra byte dau tien (RIFF) truoc khi tra 200 OK; neu bi 403 tu dong chuyen sang pipe yt-dlp -> ffmpeg.
 """
 
 import base64
@@ -29,9 +26,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 MUSIC_VERSION = "1.5.0"
-VIDEO_VERSION = "1.2.1"
+VIDEO_VERSION = "1.2.2"
 
 TMP_ROOT = Path(tempfile.gettempdir())
 CACHE_DIR = Path(os.environ.get("MUSIC_CACHE_DIR", str(TMP_ROOT / "xiaozhi_music_cache")))
@@ -514,7 +511,7 @@ def ensure_track_mp3(query: str) -> tuple[str, Path, dict]:
 
 
 # =========================
-# Video AVI 30fps v1.2 Logic
+# Video AVI 30fps v1.2.2 Logic (403-proof headers + pipe fallback)
 # =========================
 def sanitize_avi_filename(name: str) -> str:
     clean = re.sub(r'[\\/:*?"<>|]+', " ", name or "video").strip()
@@ -645,7 +642,8 @@ def video_ytdlp_base_args(player_clients: str | None = None) -> list[str]:
 def get_video_client_candidates() -> list[str | None]:
     if ensure_cookies_file():
         return [None, "web", "tv_downgraded,web", "android_vr,tv_embedded"]
-    return ["android_vr,tv_embedded", None, "tv_embedded,web"]
+    # Try default client (uses nodejs/deno EJS) first, then android_vr/tv_embedded
+    return [None, "android_vr,tv_embedded", "tv_embedded,web"]
 
 
 def search_video_ytdlp(q: str, limit: int) -> list[dict]:
@@ -694,6 +692,7 @@ def build_ffmpeg_avi_cmd(
     preset: str,
     pipe_out: bool = False,
     start_sec: int = 0,
+    http_headers: dict | None = None,
 ) -> list[str]:
     p = VIDEO_PRESETS[preset]
     vf = (
@@ -701,10 +700,26 @@ def build_ffmpeg_avi_cmd(
         f"pad={p['w']}:{p['h']}:(ow-iw)/2:(oh-ih)/2,fps={p['fps']}"
     )
     cmd = ["ffmpeg", "-loglevel", "error", "-y"]
-    if start_sec > 0:
+    is_http = input_src.startswith(("http://", "https://"))
+    if is_http:
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+        if http_headers:
+            ua = http_headers.get("User-Agent") or http_headers.get("user-agent")
+            if ua:
+                cmd.extend(["-user_agent", str(ua)])
+            hdr_lines = []
+            for k, v in http_headers.items():
+                if k.lower() == "user-agent":
+                    continue
+                hdr_lines.append(f"{k}: {v}")
+            if hdr_lines:
+                cmd.extend(["-headers", "\r\n".join(hdr_lines) + "\r\n"])
+    if start_sec > 0 and input_src != "pipe:0":
+        cmd.extend(["-ss", str(start_sec)])
+    cmd.extend(["-i", input_src])
+    if start_sec > 0 and input_src == "pipe:0":
         cmd.extend(["-ss", str(start_sec)])
     cmd.extend([
-        "-i", input_src,
         "-vf", vf,
         "-c:v", "mjpeg",
         "-q:v", p["q"],
@@ -724,19 +739,37 @@ def short_err(stderr: str, fallback: str) -> str:
     return lines[-1][:220] if lines else fallback
 
 
-def resolve_youtube_stream_url(vid: str) -> str:
+def resolve_youtube_stream_info(vid: str) -> tuple[str, dict, str | None]:
+    """Lay link truc tiep + http_headers chinh xac tu yt-dlp de ffmpeg khong bi 403."""
     url = f"https://www.youtube.com/watch?v={vid}"
     last_err = ""
     for clients in get_video_client_candidates():
         res = subprocess.run(
-            video_ytdlp_base_args(clients) + ["-g", "-f", "best[height<=360]/worst", url],
+            video_ytdlp_base_args(clients) + [
+                "--dump-single-json",
+                "-f", "best[height<=360][ext=mp4]/best[height<=360]/worst",
+                url,
+            ],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=35,
         )
         if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip().splitlines()[0]
-        last_err = short_err(res.stderr, "Không lấy được luồng YouTube")
+            try:
+                info = json.loads(res.stdout)
+                direct = info.get("url") or ""
+                headers = info.get("http_headers") or {}
+                if not direct:
+                    req_fmts = info.get("requested_formats") or []
+                    if req_fmts and req_fmts[0].get("url"):
+                        direct = req_fmts[0]["url"]
+                        headers = req_fmts[0].get("http_headers") or headers
+                if direct:
+                    return direct, headers, clients
+            except Exception as e:
+                last_err = str(e)
+        else:
+            last_err = short_err(res.stderr, "Không lấy được luồng YouTube")
     raise RuntimeError(f"Không lấy được luồng YouTube: {last_err}")
 
 
@@ -781,7 +814,7 @@ HOME_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h2>Xiaozhi Music (v1.5) &amp; Video AVI 30fps (v2.1)</h2>
+  <h2>Xiaozhi Music (v1.5) &amp; Video AVI 30fps (v2.1.1)</h2>
   <p>Link cố định 2-trong-1 cho ESP32-S3: Nhạc MP3 + tự động nối về điện thoại ở nhà để stream Video AVI 30fps.</p>
   <div class="pill" id="nodePill">Đang kiểm tra trạm điện thoại...</div>
   <div class="tabs">
@@ -903,7 +936,7 @@ OFFLINE_NODE_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8
 .box{max-width:460px;margin:40px auto;background:#fff;border:1px solid #FBCFE8;border-radius:16px;padding:24px}
 h3{color:#DB2777;margin-top:0}code{background:#FCE7F3;padding:3px 8px;border-radius:6px}</style></head>
 <body><div class="box"><h3>Trạm điện thoại ở nhà chưa kết nối</h3>
-<p>Hãy mở Termux trên điện thoại cũ và chạy lệnh <code>./start_termux.sh</code>, đợi 5 giây rồi tải lại trang này.</p>
+<p>Hãy mở Termux trên điện thoại cũ và chạy lệnh <code>bash start_termux.sh</code>, đợi 5 giây rồi tải lại trang này.</p>
 <p><a href="/">Về trang chính</a></p></div></body></html>"""
 
 
@@ -972,6 +1005,50 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
         except ValueError as e:
             self._send_json({"ok": False, "detail": str(e)}, 400)
 
+    def _pump_avi_process(self, proc: subprocess.Popen, start: int, yt_proc: subprocess.Popen | None = None) -> bool:
+        first_chunk = proc.stdout.read(32768) if proc.stdout else b""
+        if not first_chunk or not first_chunk.startswith(b"RIFF"):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            proc.wait()
+            if yt_proc:
+                try:
+                    yt_proc.kill()
+                except Exception:
+                    pass
+                yt_proc.wait()
+            return False
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/x-msvideo")
+            self.send_header("X-Video-Start-Sec", str(start))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(first_chunk)
+            while True:
+                chunk = proc.stdout.read(32768)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            proc.wait()
+            if yt_proc:
+                try:
+                    yt_proc.kill()
+                except Exception:
+                    pass
+                yt_proc.wait()
+        return True
+
     def _handle_video_stream(self, qs: dict):
         if self._maybe_redirect_to_node(self.path, qs):
             return
@@ -987,34 +1064,35 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
             self._send_json({"detail": str(e)}, 400)
             return
 
+        # Buoc 1: Thu stream truc tiep bang ffmpeg voi dung HTTP headers tu yt-dlp (tua -ss cuc nhanh)
+        used_clients = None
         try:
-            direct_url = resolve_youtube_stream_url(vid)
-        except Exception as e:
-            self._send_json({"detail": str(e)}, 502)
+            direct_url, headers, used_clients = resolve_youtube_stream_info(vid)
+            ff_cmd = build_ffmpeg_avi_cmd(
+                direct_url, "", preset, pipe_out=True, start_sec=start, http_headers=headers
+            )
+            proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if self._pump_avi_process(proc, start):
+                return
+        except Exception:
+            pass
+
+        # Buoc 2 (Du phong chong 403): Pipe thang yt-dlp -o - -> ffmpeg -i pipe:0
+        url = f"https://www.youtube.com/watch?v={vid}"
+        yt_cmd = video_ytdlp_base_args(used_clients) + [
+            "-f", "best[height<=360][ext=mp4]/best[height<=360]/worst",
+            "-o", "-",
+            url,
+        ]
+        ff_pipe_cmd = build_ffmpeg_avi_cmd("pipe:0", "", preset, pipe_out=True, start_sec=start)
+        yt_proc = subprocess.Popen(yt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff_proc = subprocess.Popen(ff_pipe_cmd, stdin=yt_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if yt_proc.stdout:
+            yt_proc.stdout.close()
+        if self._pump_avi_process(ff_proc, start, yt_proc=yt_proc):
             return
 
-        ff_cmd = build_ffmpeg_avi_cmd(direct_url, "", preset, pipe_out=True, start_sec=start)
-        proc = subprocess.Popen(ff_cmd, stdout=subprocess.PIPE)
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "video/x-msvideo")
-            self.send_header("X-Video-Start-Sec", str(start))
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            while True:
-                chunk = proc.stdout.read(32768)
-                if not chunk:
-                    break
-                try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    break
-        finally:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            proc.wait()
+        self._send_json({"detail": "Không thể mở luồng video YouTube (403/timeout)"}, 502)
 
     def _handle_video_download(self, qs: dict):
         if self._maybe_redirect_to_node(self.path, qs):
@@ -1214,7 +1292,7 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND, "Track not found in cache")
             return
 
-        # --- Video AVI 30fps v1.2 ---
+        # --- Video AVI 30fps v1.2.2 ---
         if path == "/api/video/search":
             q = (qs.get("q", [""])[0] or "").strip()
             if not q or len(q) > 120:
@@ -1247,7 +1325,7 @@ def main():
     ck = inspect_cookies()
     print(
         f"Xiaozhi Media API Cloud v{APP_VERSION} (Music {MUSIC_VERSION} + Video {VIDEO_VERSION}) "
-        f"listening on 0.0.0.0:{port} (COOKIES={ck['cookies_valid_utf8']}, AUTH={ck['has_yt_auth']}, DENO={HAS_DENO})"
+        f"listening on 0.0.0.0:{port} (COOKIES={ck['cookies_valid_utf8']}, AUTH={ck['has_yt_auth']}, DENO={HAS_DENO}, NODE={HAS_NODE})"
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), MediaAPIHandler)
     try:
