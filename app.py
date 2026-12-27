@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Xiaozhi Media API Cloud v2.0 (Gop chung Nhac v1.5 + Video AVI 30fps v1.2 cho ESP32-S3 ES3C35P)
-- Chay 24/7 mien phi tren Render ($PORT) hoac Hugging Face Spaces (Docker, port 7860).
-- Nhac MP3 (giu nguyen 100% API v1.5):
-  + GET /api/ping
-  + GET /api/search?q=...
-  + GET /api/play?q=...        (X-Track-Title-UTF8, X-Track-Title)
-  + GET /api/stream?id=...
-- Video YouTube -> AVI 30fps (MJPEG + PCM 16kHz mono, ho tro tua start=<giay>):
-  + GET /health
-  + GET /api/video/search?q=...&limit=8   (3 tang: InnerTube -> HTML -> yt-dlp)
-  + GET /api/video/stream?v=...&preset=smooth|hd&start=0
-  + GET /api/video/download?v=...&preset=hd|smooth&start=0&title=...
-- Ho tro tu dong ca YT_COOKIES (text tho) va YTDLP_COOKIES_B64 (Base64) + Deno 2.x.
+Xiaozhi Media API Cloud v2.1 (Nhac v1.5 + Video AVI 30fps v1.2 + Auto-Sync Link Co Dinh)
+- Chay 24/7 tren Render (lam tram co dinh + Nhac MP3) va tren Termux Android (stream YouTube AVI 30fps).
+- Tu dong dung tempfile.gettempdir() nen chay muot tren ca Linux/Render lan Termux Android (khong can sua /tmp).
+- Tinh nang dong bo link co dinh (v2.1):
+  + GET/POST /api/video/register?url=https://xxx.trycloudflare.com  (Termux tu dong bao link moi len Render)
+  + GET /api/video/endpoint                                         (ESP32 hoi Render de lay link Termux moi nhat)
+  + GET /video                                                      (Link co dinh tren trinh duyet -> tu chuyen huong sang Termux)
+  + GET /api/video/stream & /download tren Render: neu da co Termux dang ky -> tu chuyen huong 302 sang Termux!
 """
 
 import base64
@@ -34,25 +29,29 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 MUSIC_VERSION = "1.5.0"
-VIDEO_VERSION = "1.2.0"
+VIDEO_VERSION = "1.2.1"
 
-CACHE_DIR = Path(os.environ.get("MUSIC_CACHE_DIR", "/tmp/xiaozhi_music_cache"))
+TMP_ROOT = Path(tempfile.gettempdir())
+CACHE_DIR = Path(os.environ.get("MUSIC_CACHE_DIR", str(TMP_ROOT / "xiaozhi_music_cache")))
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 MAX_CACHE_FILES = 20
 MP3_BITRATE = os.environ.get("MP3_BITRATE", "128k")
 MAX_DURATION_SEC = int(os.environ.get("MAX_DURATION_SEC", "600"))
 MIN_DURATION_SEC = int(os.environ.get("MIN_DURATION_SEC", "35"))
 INSECURE_SSL = os.environ.get("YTDLP_NO_CHECK_CERT", "").strip() == "1"
+VIDEO_SYNC_KEY = os.environ.get("VIDEO_SYNC_KEY", "").strip()
 
 VIDEO_PRESETS = {
     "hd": {"w": 480, "h": 320, "fps": 30, "q": "10"},
     "smooth": {"w": 320, "h": 214, "fps": 30, "q": "10"},
 }
 
-COOKIES_PATH = Path("/tmp/yt_cookies.txt")
-COOKIES_HASH_PATH = Path("/tmp/yt_cookies.sha256")
+COOKIES_PATH = TMP_ROOT / "yt_cookies.txt"
+COOKIES_HASH_PATH = TMP_ROOT / "yt_cookies.sha256"
+VIDEO_NODE_PATH = TMP_ROOT / "xiaozhi_video_node.json"
+
 UA_BROWSER = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -64,7 +63,9 @@ HAS_FFMPEG = shutil.which("ffmpeg") is not None
 HAS_YTDLP = shutil.which("yt-dlp") is not None
 
 CACHE_LOCK = threading.Lock()
+NODE_LOCK = threading.Lock()
 TRACK_META: dict[str, dict] = {}
+VIDEO_NODE: dict = {"url": "", "updated_at": 0.0}
 
 AVOID_KEYWORDS = [
     "remix", "vinahouse", "tiktok", "tik tok", "hot trend",
@@ -78,6 +79,63 @@ PREFER_KEYWORDS = [
     "official music video", "official mv", "official audio", "official video",
     "official", "mv", "lyric", "lyrics", "vietsub", "audio",
 ]
+
+
+# =========================
+# Video Node Registry (Auto-Sync Termux -> Render)
+# =========================
+def _load_video_node():
+    global VIDEO_NODE
+    if VIDEO_NODE_PATH.exists():
+        try:
+            data = json.loads(VIDEO_NODE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("url"), str):
+                VIDEO_NODE = {
+                    "url": data.get("url", "").rstrip("/"),
+                    "updated_at": float(data.get("updated_at") or 0.0),
+                }
+        except Exception:
+            pass
+
+
+def _validate_node_url(raw_url: str) -> str:
+    u = (raw_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("URL phải bắt đầu bằng https://")
+    host = (parsed.hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "0.0.0.0") or host.endswith(".local"):
+        raise ValueError("Không chấp nhận địa chỉ nội bộ")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def set_video_node(raw_url: str) -> dict:
+    clean = _validate_node_url(raw_url)
+    now = time.time()
+    with NODE_LOCK:
+        VIDEO_NODE["url"] = clean
+        VIDEO_NODE["updated_at"] = now
+        try:
+            VIDEO_NODE_PATH.write_text(json.dumps(VIDEO_NODE), encoding="utf-8")
+        except Exception:
+            pass
+    return get_video_node_status()
+
+
+def get_video_node_status() -> dict:
+    with NODE_LOCK:
+        url = VIDEO_NODE.get("url") or ""
+        updated_at = float(VIDEO_NODE.get("updated_at") or 0.0)
+    age = int(max(0, time.time() - updated_at)) if updated_at > 0 else -1
+    return {
+        "video_node": url,
+        "updated_at": int(updated_at),
+        "age_sec": age,
+        "online": bool(url) and (age >= 0 and age <= 900),
+    }
+
+
+_load_video_node()
 
 
 # =========================
@@ -169,7 +227,6 @@ def get_ytdlp_version() -> str:
         return "unknown"
 
 
-# Initialize cookies on startup if present
 ensure_cookies_file()
 
 
@@ -684,7 +741,7 @@ def resolve_youtube_stream_url(vid: str) -> str:
 
 
 # =========================
-# Unified Web UI (Nhac + Video)
+# Unified Web UI (Nhac + Video + Trang thai Tram Dien Thoai)
 # =========================
 HOME_HTML = r"""<!DOCTYPE html>
 <html lang="vi">
@@ -696,7 +753,8 @@ HOME_HTML = r"""<!DOCTYPE html>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FFF0F5; color: #4A1D33; padding: 18px; }
   .wrap { max-width: 720px; margin: 0 auto; background: #FFFFFF; border: 1px solid #FBCFE8; border-radius: 18px; padding: 20px; box-shadow: 0 6px 20px rgba(236,72,153,0.08); }
   h2 { margin: 0 0 6px; color: #DB2777; }
-  p { color: #9D4D72; font-size: 14px; margin: 0 0 14px; }
+  p { color: #9D4D72; font-size: 14px; margin: 0 0 12px; }
+  .pill { display: inline-block; font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #FCE7F3; color: #9D174D; margin-bottom: 12px; }
   .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
   .tab { flex: 1; padding: 10px 14px; border-radius: 12px; border: 1px solid #F9A8D4; background: #FFF5F8; color: #9D174D; font-weight: 600; cursor: pointer; }
   .tab.active { background: #EC4899; color: #fff; border-color: #EC4899; }
@@ -723,8 +781,9 @@ HOME_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h2>Xiaozhi Music (v1.5) &amp; Video AVI 30fps (v1.2)</h2>
-  <p>Server 2-trong-1 cho ESP32-S3: phát nhạc MP3 bản gốc + stream YouTube sang AVI 30fps.</p>
+  <h2>Xiaozhi Music (v1.5) &amp; Video AVI 30fps (v2.1)</h2>
+  <p>Link cố định 2-trong-1 cho ESP32-S3: Nhạc MP3 + tự động nối về điện thoại ở nhà để stream Video AVI 30fps.</p>
+  <div class="pill" id="nodePill">Đang kiểm tra trạm điện thoại...</div>
   <div class="tabs">
     <button class="tab active" id="tMusic" onclick="switchTab('music')">🎵 Nhạc MP3 (v1.5)</button>
     <button class="tab" id="tVideo" onclick="switchTab('video')">🎬 Video AVI 30fps</button>
@@ -748,7 +807,7 @@ HOME_HTML = r"""<!DOCTYPE html>
       </select>
       <button class="go" id="vbtn" onclick="searchVideo()">Tìm Video</button>
     </div>
-    <div class="box" id="vstatus">Endpoint stream ESP32: <code id="vApi"></code></div>
+    <div class="box" id="vstatus">Endpoint stream cố định: <code id="vApi"></code></div>
     <div id="vlist"></div>
   </div>
 </div>
@@ -759,6 +818,15 @@ document.getElementById('vApi').textContent = location.origin + '/api/video/stre
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+fetch('/api/video/endpoint').then(r => r.json()).then(d => {
+  const pill = document.getElementById('nodePill');
+  if (d.video_node) {
+    pill.textContent = (d.online ? '🟢 Trạm điện thoại đang online: ' : '🟡 Trạm điện thoại (cập nhật ' + d.age_sec + 's trước): ') + d.video_node;
+  } else {
+    pill.textContent = '⚪ Chạy trực tiếp tại máy chủ này (chưa gắn trạm điện thoại từ xa)';
+  }
+}).catch(() => {});
+
 function switchTab(which) {
   document.getElementById('paneMusic').classList.toggle('hidden', which !== 'music');
   document.getElementById('paneVideo').classList.toggle('hidden', which !== 'video');
@@ -828,6 +896,16 @@ async function searchVideo() {
 </html>
 """
 
+OFFLINE_NODE_HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trạm điện thoại chưa bật</title>
+<style>body{font-family:system-ui,sans-serif;background:#FFF0F5;color:#4A1D33;padding:24px;text-align:center}
+.box{max-width:460px;margin:40px auto;background:#fff;border:1px solid #FBCFE8;border-radius:16px;padding:24px}
+h3{color:#DB2777;margin-top:0}code{background:#FCE7F3;padding:3px 8px;border-radius:6px}</style></head>
+<body><div class="box"><h3>Trạm điện thoại ở nhà chưa kết nối</h3>
+<p>Hãy mở Termux trên điện thoại cũ và chạy lệnh <code>./start_termux.sh</code>, đợi 5 giây rồi tải lại trang này.</p>
+<p><a href="/">Về trang chính</a></p></div></body></html>"""
+
 
 class MediaAPIHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -842,6 +920,24 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_redirect(self, target_url: str):
+        self.send_response(302)
+        self.send_header("Location", target_url)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+
+    def _maybe_redirect_to_node(self, raw_path_and_query: str, qs: dict) -> bool:
+        if (qs.get("local", ["0"])[0] or "0").strip() == "1":
+            return False
+        node = get_video_node_status()
+        if node["video_node"]:
+            sep = "&" if "?" in raw_path_and_query else "?"
+            target = f"{node['video_node']}{raw_path_and_query}{sep}local=1"
+            self._send_redirect(target)
+            return True
+        return False
 
     def _stream_mp3(self, mp3_path: Path, title: str = ""):
         size = mp3_path.stat().st_size
@@ -866,7 +962,19 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     break
 
+    def _handle_register(self, url_val: str, key_val: str):
+        if VIDEO_SYNC_KEY and key_val != VIDEO_SYNC_KEY:
+            self._send_json({"ok": False, "detail": "Sai khóa đồng bộ"}, 403)
+            return
+        try:
+            st = set_video_node(url_val)
+            self._send_json({"ok": True, **st})
+        except ValueError as e:
+            self._send_json({"ok": False, "detail": str(e)}, 400)
+
     def _handle_video_stream(self, qs: dict):
+        if self._maybe_redirect_to_node(self.path, qs):
+            return
         v = (qs.get("v", [""])[0] or "").strip()
         preset = (qs.get("preset", ["smooth"])[0] or "smooth").strip()
         start_raw = (qs.get("start", ["0"])[0] or "0").strip()
@@ -909,6 +1017,8 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
             proc.wait()
 
     def _handle_video_download(self, qs: dict):
+        if self._maybe_redirect_to_node(self.path, qs):
+            return
         v = (qs.get("v", [""])[0] or "").strip()
         preset = (qs.get("preset", ["hd"])[0] or "hd").strip()
         title = (qs.get("title", ["video"])[0] or "video").strip()
@@ -973,6 +1083,19 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/video/register":
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(min(length, 4096)) if length > 0 else b"{}"
+            try:
+                data = json.loads(body.decode("utf-8", errors="ignore"))
+            except Exception:
+                data = {}
+            self._handle_register(str(data.get("url", "")), str(data.get("key", "")))
+            return
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -985,6 +1108,30 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+
+        if path == "/video":
+            node = get_video_node_status()
+            if node["video_node"]:
+                self._send_redirect(node["video_node"] + "/")
+            else:
+                data = OFFLINE_NODE_HTML.encode("utf-8")
+                self.send_response(503)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            return
+
+        if path == "/api/video/register":
+            self._handle_register(
+                (qs.get("url", [""])[0] or "").strip(),
+                (qs.get("key", [""])[0] or "").strip(),
+            )
+            return
+
+        if path == "/api/video/endpoint":
+            self._send_json({"ok": True, **get_video_node_status()})
             return
 
         if path == "/api/ping":
@@ -1001,6 +1148,7 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
                 "has_deno": HAS_DENO,
                 "has_node": HAS_NODE,
                 "video_presets": list(VIDEO_PRESETS.keys()),
+                **get_video_node_status(),
             })
             return
 
@@ -1017,6 +1165,7 @@ class MediaAPIHandler(BaseHTTPRequestHandler):
                 "yt_dlp": HAS_YTDLP,
                 "yt_dlp_version": get_ytdlp_version(),
                 **ck,
+                **get_video_node_status(),
                 "presets": list(VIDEO_PRESETS.keys()),
             })
             return
